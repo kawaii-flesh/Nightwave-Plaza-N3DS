@@ -12,7 +12,7 @@ include $(DEVKITARM)/3ds_rules
 APP_TITLE	:= Nightwave Plaza N3DS
 APP_AUTHOR	:= kawaii-flesh
 
-VERSION_MAJOR := 0
+VERSION_MAJOR := 1
 VERSION_MINOR := 0
 VERSION_BUGFX := 0
 
@@ -37,14 +37,14 @@ CFLAGS	:=	-g -Wall -O2 -mword-relocations \
 			-ffunction-sections \
 			$(ARCH)
 
-CFLAGS	+=	$(INCLUDE) -D__3DS__ `$(PREFIX)pkg-config vorbisidec --cflags`
+CFLAGS	+=	$(INCLUDE) -D__3DS__ `$(PREFIX)pkg-config opusfile --cflags`
 
 CXXFLAGS	:= $(CFLAGS) -fno-rtti -fno-exceptions -std=gnu++11
 
 ASFLAGS	:=	-g $(ARCH)
 LDFLAGS	=	-specs=3dsx.specs -g $(ARCH) -Wl,-Map,$(notdir $*.map)
 
-LIBS 	:= -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lcitro2d -lcitro3d -lctru -lm `$(PREFIX)pkg-config vorbisidec --libs`
+LIBS 	:= -lcurl -lmbedtls -lmbedx509 -lmbedcrypto -lz -lcitro2d -lcitro3d -lctru -lm `$(PREFIX)pkg-config opusfile --libs`
 
 #---------------------------------------------------------------------------------
 LIBDIRS	:= $(CTRULIB)

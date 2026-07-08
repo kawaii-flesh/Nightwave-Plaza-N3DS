@@ -1,12 +1,13 @@
 #include "audio.h"
 #include "constants.h"
 
+#include <opusfile.h>
 #include <stdio.h>
 #include <string.h>
 
 #define ARRAY_SIZE(x) (sizeof(x) / sizeof((x)[0]))
 
-static OggVorbis_File s_vf;
+static OggOpusFile *s_opusFile = NULL;
 static int16_t *s_audioBuffer = NULL;
 static size_t s_audioBufferSize = 0;
 static size_t s_samplesPerBuf = 0;
@@ -17,24 +18,25 @@ struct RingBuffer *s_ringBuffer;
 static LightEvent *s_newSong;
 static LightEvent s_audioEvent;
 
-static bool ndspAndBuffsInit(OggVorbis_File *vf) {
-  vorbis_info *vi = ov_info(vf, -1);
-  if (!vi) {
-    printf("Failed to get vorbis info\n");
+static bool ndspAndBuffsInit(OggOpusFile *of) {
+  const OpusHead *opusHead = op_head(of, -1);
+  if (!opusHead) {
+    printf("Failed to get Opus head\n");
     return false;
   }
 
-  s_channels = vi->channels;
-  s_samplesPerBuf = vi->rate * 120 / 1000;
+  s_channels = opusHead->channel_count;
+  int sampleRate = 48000;
+  s_samplesPerBuf = sampleRate * 120 / 1000;
 
-  printf("Audio: %ld Hz, %d ch\n", vi->rate, vi->channels);
+  printf("Audio: %d Hz, %d ch\n", sampleRate, s_channels);
 
   ndspChnReset(0);
   ndspSetOutputMode(NDSP_OUTPUT_STEREO);
   ndspChnSetInterp(0, NDSP_INTERP_POLYPHASE);
-  ndspChnSetRate(0, (float)vi->rate);
-  ndspChnSetFormat(0, vi->channels == 1 ? NDSP_FORMAT_MONO_PCM16
-                                        : NDSP_FORMAT_STEREO_PCM16);
+  ndspChnSetRate(0, (float)sampleRate);
+  ndspChnSetFormat(0, s_channels == 1 ? NDSP_FORMAT_MONO_PCM16
+                                      : NDSP_FORMAT_STEREO_PCM16);
 
   s_audioBufferSize = s_samplesPerBuf * (size_t)s_channels * sizeof(int16_t);
   const size_t totalBytes = s_audioBufferSize * ARRAY_SIZE(s_waveBufs);
@@ -58,32 +60,34 @@ static bool ndspAndBuffsInit(OggVorbis_File *vf) {
   return true;
 }
 
-static int s_oldSection = -1;
-static bool fillBuffer(OggVorbis_File *vf, ndspWaveBuf *waveBuf) {
+static int s_oldLink = -1;
+static bool fillBuffer(OggOpusFile *of, ndspWaveBuf *waveBuf) {
   int totalBytes = 0;
+  int16_t *pcmBuffer = (int16_t *)waveBuf->data_pcm16;
+  int samplesToRead = s_samplesPerBuf * s_channels;
 
   while (totalBytes < s_audioBufferSize && !s_quitFlag) {
-    char *buffer = (char *)waveBuf->data_pcm16 + totalBytes;
-    int bufferSize = s_audioBufferSize - totalBytes;
+    int li = -1;
+    int samplesRead = op_read(of, pcmBuffer + (totalBytes / sizeof(int16_t)),
+                              samplesToRead, &li);
 
-    int currentSection = -1;
-    int bytesRead = ov_read(vf, buffer, bufferSize, &currentSection);
-    if (currentSection != s_oldSection) {
-      s_oldSection = currentSection;
-      LightEvent_Signal(s_newSong);
-    }
-    if (bytesRead == OV_HOLE) {
-      continue;
-    }
-
-    if (bytesRead <= 0) {
-      if (bytesRead < 0) {
-        printf("ov_read: %d\n", bytesRead);
-      }
+    if (samplesRead < 0) {
+      printf("op_read error: %d\n", samplesRead);
       break;
     }
 
+    if (li != s_oldLink) {
+      s_oldLink = li;
+      LightEvent_Signal(s_newSong);
+    }
+
+    if (samplesRead == 0) {
+      break;
+    }
+
+    int bytesRead = samplesRead * s_channels * sizeof(int16_t);
     totalBytes += bytesRead;
+    samplesToRead -= samplesRead;
   }
 
   if (totalBytes == 0) {
@@ -106,7 +110,7 @@ static void audioCallback(void *nul_) {
 }
 
 static void audioThread(void *arg) {
-  OggVorbis_File *vf = (OggVorbis_File *)arg;
+  OggOpusFile *of = (OggOpusFile *)arg;
 
   while (!s_quitFlag) {
     bool filledAny = false;
@@ -118,7 +122,7 @@ static void audioThread(void *arg) {
 
       s_waveBufs[i].nsamples = s_samplesPerBuf;
 
-      if (!fillBuffer(vf, &s_waveBufs[i])) {
+      if (!fillBuffer(of, &s_waveBufs[i])) {
         printf("Stream ended\n");
         s_quitFlag = true;
         return;
@@ -133,51 +137,51 @@ static void audioThread(void *arg) {
   }
 }
 
-static size_t tremorRead(void *ptr, size_t size, size_t nmemb,
-                         void *datasource) {
-  unsigned char *out = (unsigned char *)ptr;
-  size_t needed = size * nmemb;
+static int opusRead(void *_stream, unsigned char *_ptr, int _nbytes) {
+  int total_read = 0;
+  int needed = _nbytes;
 
-  size_t avail = ringBufferAvailable(s_ringBuffer);
-  while (avail == 0) {
-    if (s_quitFlag) {
-      return 0;
+  while (total_read < needed) {
+    size_t avail = ringBufferAvailable(s_ringBuffer);
+    if (avail == 0) {
+      if (s_quitFlag) {
+        return total_read;
+      }
+      svcSleepThread(1 * 1000 * 1000);
+      continue;
     }
 
-    svcSleepThread(2 * 1000 * 1000);
-    avail = ringBufferAvailable(s_ringBuffer);
+    int to_read =
+        (avail < (needed - total_read)) ? (int)avail : (needed - total_read);
+    ringBufferRead(s_ringBuffer, _ptr + total_read, to_read);
+    total_read += to_read;
   }
-  if (avail < needed) {
-    needed = avail - (avail % size);
-  }
-  ringBufferRead(s_ringBuffer, out, needed);
 
-  return needed / size;
+  return total_read;
 }
 
-static int tremorClose(void *datasource) { return 0; }
-
-static ov_callbacks tremorCallbacks = {.read_func = tremorRead,
-                                       .seek_func = NULL,
-                                       .close_func = tremorClose,
-                                       .tell_func = NULL};
+static int opusClose(void *_stream) { return 0; }
 
 static Thread s_audioThreadID = NULL;
+
 bool audioInit(struct RingBuffer *ringBuffer, LightEvent *newSongEvent) {
   LightEvent_Init(&s_audioEvent, RESET_ONESHOT);
   s_ringBuffer = ringBuffer;
-  int err =
-      ov_open_callbacks((void *)0xdeadc0de, &s_vf, NULL, 0, tremorCallbacks);
-  if (err < 0) {
-    printf("ov_open_callbacks: %d\n", err);
+  OpusFileCallbacks callbacks = {
+      .read = opusRead, .seek = NULL, .tell = NULL, .close = opusClose};
+
+  int err = 0;
+  s_opusFile = op_open_callbacks((void *)0xdeadc0de, &callbacks, NULL, 0, &err);
+  if (!s_opusFile) {
+    printf("op_open_callbacks failed: %d\n", err);
     return false;
   }
 
-  printf("Vorbis opened!\n");
+  printf("Opus file opened!\n");
 
-  if (!ndspAndBuffsInit(&s_vf)) {
+  if (!ndspAndBuffsInit(s_opusFile)) {
     printf("audioInit failed\n");
-    ov_clear(&s_vf);
+    op_free(s_opusFile);
     return false;
   }
 
@@ -191,12 +195,12 @@ bool audioInit(struct RingBuffer *ringBuffer, LightEvent *newSongEvent) {
 
   s_newSong = newSongEvent;
 
-  Thread audioThreadID = threadCreate(audioThread, &s_vf, THREAD_STACK_SZ,
+  Thread audioThreadID = threadCreate(audioThread, s_opusFile, THREAD_STACK_SZ,
                                       priority, THREAD_AFFINITY, false);
 
   if (!audioThreadID) {
     printf("Failed to create audio thread\n");
-    ov_clear(&s_vf);
+    op_free(s_opusFile);
     return false;
   }
 
@@ -217,7 +221,10 @@ void audioExit() {
     linearFree(s_audioBuffer);
   }
 
-  ov_clear(&s_vf);
+  if (s_opusFile) {
+    op_free(s_opusFile);
+    s_opusFile = NULL;
+  }
 
   printf("Audio thread exit\n");
 }
